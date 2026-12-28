@@ -6,11 +6,33 @@ import regex
 from typing  import List, Iterable, Iterator
 import copy
 from collections import defaultdict
+import os
+import multiprocessing as mp
+import math
+from collections import deque
+import numpy as np
+from pathlib import Path
 from pdb import set_trace as keyboard
+from tqdm import tqdm
 
 logger = logging.getLogger()
+CHUNK_SIZE = 10 * 1024**2
 
 PAT = r"""'(?:[sdmt]|ll|ve|re)| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S)|\s+"""
+
+def worker_initializer(tokenizer):
+        global worker_tokenizer
+        worker_tokenizer = tokenizer
+
+def encode_each_chunk(args):
+    path, pointer, length, output_format = args
+    with open(path, 'rb') as file:
+        file.seek(pointer)
+        bytes_read = file.read(length)
+        tokens = worker_tokenizer.encode(bytes_read.decode('utf-8'))
+    if output_format == 'uint16':
+        tokens = np.array(tokens, dtype=np.uint16)
+    return tokens
 
 class Tokenizer():
 
@@ -92,10 +114,93 @@ class Tokenizer():
                     tokenized_text.extend(byte_list)
         return [self.token2id[tokens] for tokens in tokenized_text]
     
+    def chunk_object(self, iterable, chunk_size, file_address, output_format=None):
+        iterable.seek(0, os.SEEK_END)
+        total_number_of_bytes = iterable.tell()
+        iterable.seek(0)
+        chunk_number = math.ceil(total_number_of_bytes / chunk_size)
+        initial_chunk_loc = [i*chunk_size for i in range(chunk_number)]
+        final_chunk_loc = [0]
+        bytes_to_read = 4000
+        special_tokens = [special_token.encode('utf-8') for special_token in self.special_tokens]
+        for i in range(1, chunk_number):
+            pointer = initial_chunk_loc[i]
+            found_special_locs = []
+            while True:
+                iterable.seek(pointer)
+                byte_read = iterable.read(bytes_to_read)
+                for special_token in special_tokens:
+                    special_token_loc = byte_read.find(special_token)
+                    if special_token_loc != -1:
+                        found_special_locs.append(special_token_loc)
+                if len(found_special_locs) > 0:
+                    loc = min(found_special_locs)
+                    if loc + pointer != final_chunk_loc[-1]:
+                        final_chunk_loc.append(loc + pointer)
+                    break
+                else:
+                    pointer += bytes_to_read
+                    if pointer >= total_number_of_bytes - 1:
+                        break
+            if pointer >= total_number_of_bytes - 1:
+                break
+        
+        offset = [pointer_2 - pointer_1 for pointer_1, pointer_2 in zip(final_chunk_loc[:-1], final_chunk_loc[1:])]
+        offset.append(total_number_of_bytes - final_chunk_loc[-1])
+        return [(file_address, pointer, length, output_format) for pointer, length in zip(final_chunk_loc, offset)]
+    
+    def encode_large_file(self, iterable):
+        file_address = Path(iterable.name)
+        if iterable.mode == 'r':
+            iterable = iterable.buffer
+        final_file_name = file_address.parent/f"{file_address.name[:-4]}.bin"
+        pointer_offset = self.chunk_object(iterable, CHUNK_SIZE, file_address, output_format='uint16')
+        num_workers = mp.cpu_count()
+        max_number_of_items_in_queue = 2 * num_workers
+        queue = deque()
+        with tqdm(total=len(pointer_offset)) as pbar:
+            with open(final_file_name, 'wb') as file:
+                with mp.Pool(processes=num_workers, initializer=worker_initializer, initargs=(self, )) as pool:
+                    for chunk in pointer_offset:
+                        if len(queue) >= max_number_of_items_in_queue:
+                            results = queue.popleft().get()
+                            results.tofile(file)
+                            pbar.update(1)
+                            
+                        queue.append(pool.apply_async(encode_each_chunk, (chunk,)))
+                    for asyncresults in queue:
+                        results = asyncresults.get()
+                        results.tofile(file)
+                        pbar.update(1)
+                
+
     def encode_iterable(self, iterable: Iterable[str]) -> Iterator[int]:
-        for line in iterable:
-            for token in self.encode(line):
-                yield token
+        file_address = iterable.name
+        if iterable.mode == 'r':
+            iterable = iterable.buffer
+         
+        pointer_offset = self.chunk_object(iterable, CHUNK_SIZE, file_address)
+        num_workers = mp.cpu_count()
+        max_number_of_items_in_queue = 2 * num_workers
+        queue = deque()
+        with mp.Pool(processes=num_workers, initializer=worker_initializer, initargs=(self, )) as pool:
+            for chunk in pointer_offset:
+                if len(queue) >= max_number_of_items_in_queue:
+                    results = queue.popleft().get()
+                    for token in results:
+                        yield token
+                queue.append(pool.apply_async(encode_each_chunk, (chunk,)))
+            for asyncresults in queue:
+                results = asyncresults.get()
+                for token in results:
+                    yield token
+            # for results in pool.imap(encode_each_chunk, pointer_offset):
+            #     for token in results:
+            #         yield token
+
+            # for line in iterable:
+            #     for token in self.encode(line):
+            #         yield token
     
     def decode(self, ids: list[int]) -> str:
         if len(ids) == 0:
@@ -107,13 +212,12 @@ class Tokenizer():
 
 
 if __name__ == '__main__':
-    dataset_path = (pathlib.Path(__file__).resolve().parent.parent)/ "data"/ "TinyStoriesV2-GPT4-valid.txt"
+    dataset_path = (pathlib.Path(__file__).resolve().parent.parent)/ "data"/ "TinyStoriesV2-GPT4-train.txt"
     vocab_path = (pathlib.Path(__file__).resolve().parent.parent)/ "TinyStoriesV2_vocab.pkl"
     merges_path = (pathlib.Path(__file__).resolve().parent.parent)/ "TinyStoriesV2_merged_byte_pairs.pkl"
     special_tokens = ["<|endoftext|>"]
-    
+
     tokenizer = Tokenizer.from_files(vocab_path, merges_path, special_tokens)
-    # text = ','
-    text = 'rabbit and go'
-    print(tokenizer.encode(text))
-    keyboard()
+    
+    with open(dataset_path, 'r') as f:
+        tokenizer.encode_large_file(f)
